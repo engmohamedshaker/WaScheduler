@@ -1,10 +1,13 @@
 package com.wasched
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.graphics.Path
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -48,6 +51,7 @@ class WaAccessibilityService : AccessibilityService() {
     private var startedAt = 0L
     private var searchOpened = false
     private var typed = false
+    private var typeAttempts = 0
     private var typedTicks = 0
     private var sendClicks = 0
     private var lastClickAt = 0L
@@ -108,6 +112,7 @@ class WaAccessibilityService : AccessibilityService() {
         startedAt = System.currentTimeMillis()
         searchOpened = false
         typed = false
+        typeAttempts = 0
         typedTicks = 0
         sendClicks = 0
         lastClickAt = 0L
@@ -254,46 +259,140 @@ class WaAccessibilityService : AccessibilityService() {
     }
 
     private fun stepSelect(root: AccessibilityNodeInfo, pkg: String, j: SendJob) {
-        // 1) الاسم ظاهر مباشرة في القائمة
-        val hit = findExactText(root, j.target)
-        if (hit != null && clickNode(hit)) {
+        // 1) الاسم ظاهر كنتيجة؟ اضغط عليه
+        val hit = findTarget(root, j.target)
+        if (hit != null && (clickNode(hit) || tapNode(hit))) {
             phase = 1
             noSendTicks = 0
             handler.postDelayed({ tick() }, 1800)
             return
         }
-        // 2) افتح البحث
-        if (!searchOpened) {
-            val s = findSearch(root, pkg)
-            if (s != null && clickNode(s)) searchOpened = true
-            handler.postDelayed({ tick() }, 1200)
-            return
+        // 2) خانة البحث ظاهرة؟ اكتب الاسم فيها (حتى 3 محاولات)
+        val edit = walk(root) {
+            it.className?.toString()?.contains("EditText") == true && it.isVisibleToUser
         }
-        // 3) اكتب الاسم في خانة البحث
-        if (!typed) {
-            val edit = walk(root) { it.className?.toString()?.contains("EditText") == true }
-            if (edit != null) {
+        if (edit != null) {
+            if (typeAttempts < 3 && norm(edit.text?.toString() ?: "") != norm(j.target)) {
                 val args = Bundle()
                 args.putCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, j.target
                 )
                 edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                typed = true
+                typeAttempts++
                 typedTicks = 0
+                handler.postDelayed({ tick() }, 1300)
+                return
             }
-            handler.postDelayed({ tick() }, 1300)
+        } else if (!searchOpened) {
+            // 3) مفيش خانة بحث ظاهرة: افتح البحث
+            val s = findSearch(root, pkg)
+            if (s != null && (clickNode(s) || tapNode(s))) searchOpened = true
+            handler.postDelayed({ tick() }, 1200)
             return
         }
-        // 4) انتظر ظهور نتيجة البحث
+        // 4) انتظر ظهور النتيجة
         typedTicks++
-        if (typedTicks > 6) {
+        if (typedTicks > 8) {
             done(
                 false,
-                "لم أجد '${j.target}' في ${Wa.label(curPkg)}. اختر الاسم من القائمة أو اكتبه تماماً كما يظهر عندك."
+                "لم أجد '${j.target}' في ${Wa.label(curPkg)}. ظاهر على الشاشة: ${visibleTexts(root)}"
             )
             return
         }
         handler.postDelayed({ tick() }, TICK)
+    }
+
+    /** توحيد النص للمقارنة: يتجاهل التشكيل والتطويل والرموز الخفية وأشكال الألف/الياء/التاء المربوطة */
+    private fun norm(s: String): String {
+        val sb = StringBuilder()
+        for (c in s) {
+            when {
+                c in 'ً'..'ٟ' || c == 'ٰ' || c == 'ـ' -> {}
+                c == '‎' || c == '‏' || c in '‪'..'‮' ||
+                    c in '⁦'..'⁩' || c in '​'..'‍' || c == '﻿' -> {}
+                c == 'أ' || c == 'إ' || c == 'آ' || c == 'ٱ' -> sb.append('ا')
+                c == 'ى' -> sb.append('ي')
+                c == 'ة' -> sb.append('ه')
+                c.isWhitespace() || c == ' ' -> sb.append(' ')
+                else -> sb.append(c.lowercaseChar())
+            }
+        }
+        return sb.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
+    /**
+     * يلاقي صف الشخص/الجروب المطابق للاسم تماماً (بعد التوحيد) تحت خانة البحث،
+     * ويتجاهل صفوف «دعوة لاستخدام واتساب». لا يستخدم مطابقة جزئية عمداً حتى لا يرسل لشخص قريب الاسم.
+     */
+    private fun findTarget(root: AccessibilityNodeInfo, target: String): AccessibilityNodeInfo? {
+        val t = norm(target)
+        if (t.isEmpty()) return null
+        val edit = walk(root) {
+            it.className?.toString()?.contains("EditText") == true && it.isVisibleToUser
+        }
+        var minTop = 0
+        if (edit != null) {
+            val r = Rect()
+            edit.getBoundsInScreen(r)
+            minTop = r.bottom
+        }
+        val found = ArrayList<AccessibilityNodeInfo>()
+        walk(root) { n ->
+            if (n.isVisibleToUser && n.className?.toString()?.contains("EditText") != true) {
+                val s = n.text?.toString()
+                if (s != null && norm(s) == t) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    if (r.top >= minTop) found.add(n)
+                }
+            }
+            false
+        }
+        return found.firstOrNull { !inInviteRow(it) }
+    }
+
+    /** هل الصف ده فيه زرار «دعوة» (يعني الشخص مش على واتساب)؟ */
+    private fun inInviteRow(n: AccessibilityNodeInfo): Boolean {
+        var cur: AccessibilityNodeInfo? = n
+        var depth = 0
+        var row: AccessibilityNodeInfo? = null
+        while (cur != null && depth < 6) {
+            if (cur.isClickable) {
+                row = cur
+                break
+            }
+            cur = cur.parent
+            depth++
+        }
+        if (row == null) return false
+        return walk(row) { c ->
+            val s = norm(c.text?.toString() ?: "")
+            s == "دعوه" || s == "invite"
+        } != null
+    }
+
+    /** ضغطة بالإحداثيات في منتصف العنصر — بديل لو العنصر مش معرّف كأنه قابل للضغط */
+    private fun tapNode(n: AccessibilityNodeInfo): Boolean {
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        if (r.isEmpty) return false
+        val p = Path()
+        p.moveTo(r.exactCenterX(), r.exactCenterY())
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
+            .build()
+        return dispatchGesture(g, null, null)
+    }
+
+    /** أول نصوص ظاهرة على الشاشة — بتتكتب في السجل عند الفشل عشان نعرف إيه اللي حصل */
+    private fun visibleTexts(root: AccessibilityNodeInfo): String {
+        val out = LinkedHashSet<String>()
+        walk(root) { n ->
+            val s = n.text?.toString()?.trim()
+            if (n.isVisibleToUser && !s.isNullOrEmpty() && out.size < 15) out.add(s.take(30))
+            false
+        }
+        return out.joinToString(" | ")
     }
 
     private fun stepSend(root: AccessibilityNodeInfo, pkg: String, j: SendJob) {
@@ -306,7 +405,7 @@ class WaAccessibilityService : AccessibilityService() {
                     done(false, "زر الإرسال لم يستجب — '${j.target}'")
                     return
                 }
-                if (clickNode(btn)) {
+                if (clickNode(btn) || tapNode(btn)) {
                     sendClicks++
                     lastClickAt = now
                 }
