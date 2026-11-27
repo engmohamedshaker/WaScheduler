@@ -47,15 +47,47 @@ object Vars {
 object Wa {
     val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
 
-    /** أول تطبيق واتساب مثبت (العادي ثم Business) */
+    /** معرّف الحساب التوأم = اسم الباكيدج + "#2" (مثلاً com.whatsapp#2) */
+    fun base(acct: String): String = acct.substringBefore('#')
+
+    fun isTwin(acct: String): Boolean = acct.contains('#')
+
     @Suppress("DEPRECATION")
-    fun installed(ctx: Context): String? = packages.firstOrNull {
-        try {
-            ctx.packageManager.getPackageInfo(it, 0)
-            true
-        } catch (e: Exception) {
-            false
+    private fun pkgInstalled(ctx: Context, pkg: String): Boolean = try {
+        ctx.packageManager.getPackageInfo(pkg, 0)
+        true
+    } catch (e: Exception) {
+        false
+    }
+
+    fun isInstalled(ctx: Context, acct: String): Boolean =
+        pkgInstalled(ctx, base(acct)) && (!isTwin(acct) || Store.twinEnabled(ctx))
+
+    /** الحسابات المتاحة: العادي و Business، + واتساب التوأم لو فعّلته من «إعدادات الحسابات» */
+    fun installedList(ctx: Context): List<String> {
+        val out = ArrayList<String>()
+        packages.filter { pkgInstalled(ctx, it) }.forEach {
+            out.add(it)
+            if (it == "com.whatsapp" && Store.twinEnabled(ctx)) out.add("$it#2")
         }
+        return out
+    }
+
+    /** أول تطبيق واتساب مثبت */
+    fun installed(ctx: Context): String? = installedList(ctx).firstOrNull()
+
+    fun label(pkg: String): String = when (pkg) {
+        "com.whatsapp" -> "واتساب"
+        "com.whatsapp.w4b" -> "Business"
+        "com.whatsapp#2" -> "واتساب 2 (التوأم)"
+        else -> "الافتراضي"
+    }
+
+    fun badge(pkg: String): String = when (pkg) {
+        "com.whatsapp" -> "🟢 واتساب"
+        "com.whatsapp.w4b" -> "💼 Business"
+        "com.whatsapp#2" -> "🟢② واتساب 2"
+        else -> "الافتراضي"
     }
 
     fun mime(name: String): String {

@@ -23,7 +23,7 @@ object Runner {
         val app = ctx.applicationContext
         val text = Vars.apply(s.message)
         synchronized(this) {
-            s.targets.forEach { queue.addLast(SendJob(s.id, it, text, s.attachmentPath)) }
+            s.targets.forEach { queue.addLast(SendJob(s.id, it.name, it.pkg, text, s.attachmentPath)) }
         }
         Store.log(app, "بدء تنفيذ '${s.title}' (${s.targets.size} وجهة)")
         kick(app)

@@ -1,7 +1,9 @@
 package com.wasched
 
 import android.accessibilityservice.AccessibilityService
+import android.app.KeyguardManager
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
@@ -28,6 +30,7 @@ class WaAccessibilityService : AccessibilityService() {
         var instance: WaAccessibilityService? = null
         private const val TICK = 900L
         private const val JOB_TIMEOUT = 75_000L
+        private const val LOCK_WAIT = 3 * 60_000L
         private val SEND_LABELS = listOf("send", "إرسال", "ارسال", "next", "التالي")
         private val SEARCH_LABELS = listOf("search", "بحث")
     }
@@ -37,6 +40,10 @@ class WaAccessibilityService : AccessibilityService() {
 
     // حالة مهمة الإرسال
     private var job: SendJob? = null
+    private var curPkg = "" // الحساب (باكيدج واتساب) المستخدم في المهمة الحالية
+    private var chooserClicked = false // هل ضغطنا على نافذة «فتح بواسطة»؟
+    private var lockWaitStart = 0L
+    private var lockNotified = false
     private var phase = 0 // 0 = اختيار الجهة ، 1 = الضغط على إرسال
     private var startedAt = 0L
     private var searchOpened = false
@@ -51,6 +58,9 @@ class WaAccessibilityService : AccessibilityService() {
     private val scanNames = linkedSetOf<String>()
     private var scanStable = 0
     private var scanTicks = 0
+    private var scanPkg = ""
+    private var scanChooser = false
+    private val scanQueue = ArrayDeque<String>()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -102,14 +112,53 @@ class WaAccessibilityService : AccessibilityService() {
         sendClicks = 0
         lastClickAt = 0L
         noSendTicks = 0
+        chooserClicked = false
 
-        val pkg = Wa.installed(this)
+        // الحساب المحدد للجهة هو الذي يُستخدم دائماً؛ لو غير مثبت نفشل بدل ما نرسل من الحساب الخطأ
+        val pkg = when {
+            j.pkg.isEmpty() -> Wa.installed(this)
+            Wa.isInstalled(this, j.pkg) -> j.pkg
+            else -> null
+        }
         if (pkg == null) {
-            done(false, "واتساب غير مثبت على الجهاز")
+            done(
+                false,
+                if (j.pkg.isEmpty()) "واتساب غير مثبت على الجهاز"
+                else "حساب ${Wa.label(j.pkg)} غير مثبت — لم يُرسل إلى '${j.target}'"
+            )
             return
         }
+        curPkg = pkg
         if (j.attachmentPath.isNotEmpty() && !File(j.attachmentPath).exists()) {
             done(false, "الملف المرفق غير موجود (تم حذفه؟) — '${j.target}'")
+            return
+        }
+        lockWaitStart = System.currentTimeMillis()
+        lockNotified = false
+        launch(j, pkg)
+    }
+
+    /** يفتح شاشة المشاركة. لو الشاشة مقفولة (بصمة/PIN) ينتظر مع إشعار حتى تفتح القفل */
+    private fun launch(j: SendJob, pkg: String) {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        if (km.isKeyguardLocked) {
+            if (System.currentTimeMillis() - lockWaitStart > LOCK_WAIT) {
+                done(
+                    false,
+                    "الشاشة مقفولة — لم يُرسل إلى '${j.target}'. أندرويد لا يسمح لأي تطبيق بفك قفل البصمة؛ " +
+                        "افتح القفل وقت الإرسال أو أبقِ الشاشة مفتوحة."
+                )
+                return
+            }
+            if (!lockNotified) {
+                lockNotified = true
+                Store.log(this, "الشاشة مقفولة — بانتظار فك القفل لإرسال '${j.target}' (حتى 3 دقائق)")
+                Notifier.post(
+                    this, "افتح قفل الشاشة",
+                    "رسالة مجدولة إلى '${j.target}' بانتظارك — افتح القفل لإتمام الإرسال"
+                )
+            }
+            handler.postDelayed({ launch(j, pkg) }, 4000)
             return
         }
         try {
@@ -123,7 +172,7 @@ class WaAccessibilityService : AccessibilityService() {
 
     private fun buildIntent(pkg: String, j: SendJob): Intent {
         val i = Intent(Intent.ACTION_SEND)
-        i.setPackage(pkg)
+        i.setPackage(Wa.base(pkg))
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         if (j.attachmentPath.isNotEmpty()) {
             val f = File(j.attachmentPath)
@@ -159,14 +208,49 @@ class WaAccessibilityService : AccessibilityService() {
         }
         val root = rootInActiveWindow
         val pkg = root?.packageName?.toString()
-        if (root == null || pkg == null || !Wa.packages.contains(pkg)) {
+        // نافذة «فتح بواسطة» (واتساب / واتساب التوأم): نضغط على الحساب المطلوب بدل ما تسألك أنت
+        if (root != null && pkg != null && pkg != Wa.base(curPkg)) {
+            if (pickAccount(root, curPkg)) chooserClicked = true
             handler.postDelayed({ tick() }, TICK)
+            return
+        }
+        if (root == null || pkg == null) {
+            handler.postDelayed({ tick() }, TICK)
+            return
+        }
+        // حماية: للحساب التوأم لازم تكون النافذة اتضغط فيها، وإلا ممكن يكون فتح الأساسي
+        if (Wa.isTwin(curPkg) && !chooserClicked) {
+            done(false, "لم تظهر نافذة اختيار الحساب فلم أتأكد من الرقم — لم يُرسل إلى '${j.target}'")
             return
         }
         when (phase) {
             0 -> stepSelect(root, pkg, j)
             else -> stepSend(root, pkg, j)
         }
+    }
+
+    /**
+     * في نافذة «فتح بواسطة» الأيقونتان اسمهما واحد («واتساب»)؛ الأولى = الأساسي والثانية = التوأم
+     * (التوأم عليه علامة 2). يُعكس الترتيب من «إعدادات الحسابات» لو النظام رتّبها بالعكس.
+     * لا يضغط إلا لو وجد نفس اسم واتساب مكرراً، ولا يعمل داخل تطبيقنا أبداً.
+     */
+    private fun pickAccount(root: AccessibilityNodeInfo, acct: String): Boolean {
+        if (root.packageName?.toString() == packageName) return false
+        val labels = if (Wa.base(acct) == "com.whatsapp") {
+            listOf("whatsapp", "واتساب")
+        } else {
+            listOf("whatsapp business", "واتساب business", "واتساب للأعمال", "واتساب بيزنس")
+        }
+        val found = ArrayList<AccessibilityNodeInfo>()
+        walk(root) { n ->
+            val t = n.text?.toString()?.trim()?.lowercase()
+            if (t != null && labels.contains(t) && n.isVisibleToUser) found.add(n)
+            false
+        }
+        if (found.size < 2) return false
+        var idx = if (Wa.isTwin(acct)) 1 else 0
+        if (Store.twinSwap(this)) idx = 1 - idx
+        return clickNode(found[idx])
     }
 
     private fun stepSelect(root: AccessibilityNodeInfo, pkg: String, j: SendJob) {
@@ -205,7 +289,7 @@ class WaAccessibilityService : AccessibilityService() {
         if (typedTicks > 6) {
             done(
                 false,
-                "لم أجد '${j.target}' في واتساب. اكتب الاسم تماماً كما يظهر عندك (أو استخدم فحص الأسماء)."
+                "لم أجد '${j.target}' في ${Wa.label(curPkg)}. اختر الاسم من القائمة أو اكتبه تماماً كما يظهر عندك."
             )
             return
         }
@@ -233,7 +317,7 @@ class WaAccessibilityService : AccessibilityService() {
         if (sendClicks > 0) {
             noSendTicks++
             if (noSendTicks >= 2 && now - lastClickAt > 2500) {
-                done(true, "تم الإرسال إلى '${j.target}'")
+                done(true, "تم الإرسال إلى '${j.target}' عبر ${Wa.label(curPkg)}")
                 return
             }
         }
@@ -244,35 +328,49 @@ class WaAccessibilityService : AccessibilityService() {
     //  فحص أسماء المحادثات
     // ------------------------------------------------------------------
 
-    fun startScan() {
+    /** يفحص أسماء المحادثات لكل حساب في القائمة بالترتيب (واحد بعد الآخر) */
+    fun startScan(pkgs: List<String>) {
         handler.post {
             if (busy) {
                 Toast.makeText(this, "الخدمة مشغولة بمهمة أخرى، حاول بعد قليل", Toast.LENGTH_LONG).show()
                 return@post
             }
-            val pkg = Wa.installed(this)
-            val li = if (pkg != null) packageManager.getLaunchIntentForPackage(pkg) else null
-            if (li == null) {
-                Toast.makeText(this, "واتساب غير مثبت", Toast.LENGTH_LONG).show()
-                return@post
-            }
             busy = true
-            scan = true
-            scanNames.clear()
-            scanStable = 0
-            scanTicks = 0
+            scanQueue.clear()
+            scanQueue.addAll(pkgs)
             Runner.wake(this)
-            li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            try {
-                startActivity(li)
-            } catch (e: Exception) {
-                scan = false
-                busy = false
-                Toast.makeText(this, "تعذر فتح واتساب: ${e.message}", Toast.LENGTH_LONG).show()
-                return@post
-            }
-            handler.postDelayed({ scanTick() }, 3000)
+            scanNext()
         }
+    }
+
+    private fun scanNext() {
+        val pkg = scanQueue.removeFirstOrNull()
+        if (pkg == null) {
+            finishScan()
+            return
+        }
+        val li = packageManager.getLaunchIntentForPackage(Wa.base(pkg))
+        if (li == null) {
+            Toast.makeText(this, "${Wa.label(pkg)} غير مثبت", Toast.LENGTH_LONG).show()
+            scanNext()
+            return
+        }
+        scanPkg = pkg
+        scanChooser = false
+        scan = true
+        scanNames.clear()
+        scanStable = 0
+        scanTicks = 0
+        li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(li)
+        } catch (e: Exception) {
+            scan = false
+            Toast.makeText(this, "تعذر فتح ${Wa.label(pkg)}: ${e.message}", Toast.LENGTH_LONG).show()
+            scanNext()
+            return
+        }
+        handler.postDelayed({ scanTick() }, 3000)
     }
 
     private fun scanTick() {
@@ -280,8 +378,20 @@ class WaAccessibilityService : AccessibilityService() {
         scanTicks++
         val root = rootInActiveWindow
         val pkg = root?.packageName?.toString()
-        if (root == null || pkg == null || !Wa.packages.contains(pkg)) {
+        if (root != null && pkg != null && pkg != Wa.base(scanPkg)) {
+            if (pickAccount(root, scanPkg)) scanChooser = true
             if (scanTicks > 40) endScan() else handler.postDelayed({ scanTick() }, TICK)
+            return
+        }
+        if (root == null || pkg == null) {
+            if (scanTicks > 40) endScan() else handler.postDelayed({ scanTick() }, TICK)
+            return
+        }
+        if (Wa.isTwin(scanPkg) && !scanChooser) {
+            // لو فتح واتساب بدون نافذة الاختيار ممكن يكون الأساسي: لا نحفظ أسماءه كأنها التوأم
+            Store.log(this, "أُلغي فحص ${Wa.label(scanPkg)}: لم تظهر نافذة اختيار الحساب فلم أتأكد منه")
+            scanNames.clear()
+            endScan()
             return
         }
         val before = scanNames.size
@@ -305,16 +415,26 @@ class WaAccessibilityService : AccessibilityService() {
     private fun endScan() {
         scan = false
         val names = scanNames.toList()
+        val who = Wa.label(scanPkg)
         if (names.isNotEmpty()) {
-            Store.saveChats(this, names)
-            Store.log(this, "تم فحص واتساب وحفظ ${names.size} اسم")
-            Toast.makeText(this, "تم حفظ ${names.size} اسم من واتساب", Toast.LENGTH_LONG).show()
+            Store.saveChats(this, scanPkg, names)
+            Store.log(this, "تم فحص $who وحفظ ${names.size} اسم")
+            Toast.makeText(this, "تم حفظ ${names.size} اسم من $who", Toast.LENGTH_LONG).show()
         } else {
-            Store.log(this, "الفحص لم يجد أسماء — افتح واتساب على قائمة المحادثات ثم أعد المحاولة")
+            Store.log(this, "فحص $who لم يجد أسماء — افتحه على قائمة المحادثات ثم أعد المحاولة")
             Toast.makeText(
-                this, "لم أجد أسماء. افتح واتساب على قائمة المحادثات وأعد المحاولة", Toast.LENGTH_LONG
+                this, "لم أجد أسماء في $who. افتحه على قائمة المحادثات وأعد المحاولة", Toast.LENGTH_LONG
             ).show()
         }
+        if (scanQueue.isNotEmpty()) {
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            handler.postDelayed({ scanNext() }, 1500)
+        } else {
+            finishScan()
+        }
+    }
+
+    private fun finishScan() {
         val me = packageManager.getLaunchIntentForPackage(packageName)
         if (me != null) {
             me.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

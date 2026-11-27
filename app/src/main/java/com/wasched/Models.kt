@@ -8,10 +8,13 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
+/** جهة الإرسال (جروب أو شخص) + الحساب الذي يُرسل منه (اسم باكيدج واتساب، فارغ = أول حساب مثبت) */
+data class Target(val name: String, val pkg: String = "")
+
 data class Schedule(
     var id: String = UUID.randomUUID().toString(),
     var title: String = "",
-    var targets: List<String> = emptyList(),
+    var targets: List<Target> = emptyList(),
     var message: String = "",
     var attachmentPath: String = "",
     var attachmentName: String = "",
@@ -35,7 +38,9 @@ data class Schedule(
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("title", title)
-        put("targets", JSONArray(targets))
+        put("targets", JSONArray().also { a ->
+            targets.forEach { a.put(JSONObject().put("name", it.name).put("pkg", it.pkg)) }
+        })
         put("message", message)
         put("attachmentPath", attachmentPath)
         put("attachmentName", attachmentName)
@@ -54,9 +59,14 @@ data class Schedule(
 
     companion object {
         fun fromJson(o: JSONObject): Schedule {
-            val t = ArrayList<String>()
+            val t = ArrayList<Target>()
             val arr = o.optJSONArray("targets")
-            if (arr != null) for (i in 0 until arr.length()) t.add(arr.getString(i))
+            if (arr != null) for (i in 0 until arr.length()) {
+                val item = arr.get(i)
+                // الإصدار القديم كان يخزّن الأسماء كنصوص فقط
+                if (item is JSONObject) t.add(Target(item.optString("name"), item.optString("pkg")))
+                else t.add(Target(item.toString(), ""))
+            }
             return Schedule(
                 id = o.getString("id"),
                 title = o.optString("title"),
@@ -83,6 +93,7 @@ data class Schedule(
 data class SendJob(
     val scheduleId: String,
     val target: String,
+    val pkg: String,
     val text: String,
     val attachmentPath: String
 )
@@ -126,10 +137,9 @@ object Store {
         saveAll(ctx, all(ctx).filter { it.id != id })
     }
 
-    // ---- أسماء المحادثات التي تم فحصها من واتساب ----
-    @Synchronized
-    fun chats(ctx: Context): List<String> {
-        val raw = p(ctx).getString("chats", "[]") ?: "[]"
+    // ---- أسماء المحادثات التي تم فحصها من واتساب (قائمة لكل حساب) ----
+    private fun readList(ctx: Context, key: String): List<String> {
+        val raw = p(ctx).getString(key, "[]") ?: "[]"
         val out = ArrayList<String>()
         try {
             val a = JSONArray(raw)
@@ -140,9 +150,42 @@ object Store {
     }
 
     @Synchronized
-    fun saveChats(ctx: Context, names: Collection<String>) {
-        val merged = (chats(ctx) + names).distinct().sorted()
-        p(ctx).edit().putString("chats", JSONArray(merged).toString()).apply()
+    fun chats(ctx: Context, pkg: String): List<String> {
+        var l = readList(ctx, "chats_$pkg")
+        // قائمة الإصدار القديم (بدون حساب) تُنسب للواتساب العادي
+        if (pkg == "com.whatsapp") l = l + readList(ctx, "chats")
+        return l.distinct().sorted()
+    }
+
+    @Synchronized
+    fun saveChats(ctx: Context, pkg: String, names: Collection<String>) {
+        val merged = (readList(ctx, "chats_$pkg") + names).distinct().sorted()
+        p(ctx).edit().putString("chats_$pkg", JSONArray(merged).toString()).apply()
+    }
+
+    /** الحساب الافتراضي المقترح عند إضافة جهة جديدة (آخر حساب استُخدم) */
+    fun defaultPkg(ctx: Context): String {
+        val saved = p(ctx).getString("default_pkg", "") ?: ""
+        val inst = Wa.installedList(ctx)
+        return if (saved.isNotEmpty() && inst.contains(saved)) saved else inst.firstOrNull() ?: Wa.packages[0]
+    }
+
+    fun setDefaultPkg(ctx: Context, pkg: String) {
+        p(ctx).edit().putString("default_pkg", pkg).apply()
+    }
+
+    /** هل عندك نسخة توأم (مزدوجة) من واتساب العادي؟ */
+    fun twinEnabled(ctx: Context): Boolean = p(ctx).getBoolean("twin", false)
+
+    fun setTwinEnabled(ctx: Context, v: Boolean) {
+        p(ctx).edit().putBoolean("twin", v).apply()
+    }
+
+    /** عكس ترتيب (الأساسي / التوأم) في نافذة «فتح بواسطة» لو النظام رتّبها بالعكس */
+    fun twinSwap(ctx: Context): Boolean = p(ctx).getBoolean("twin_swap", false)
+
+    fun setTwinSwap(ctx: Context, v: Boolean) {
+        p(ctx).edit().putBoolean("twin_swap", v).apply()
     }
 
     // ---- السجل ----

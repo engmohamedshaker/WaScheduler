@@ -74,6 +74,7 @@ class MainActivity : AppCompatActivity() {
         menu.add(0, 1, 0, "الأذونات والإعداد")
         menu.add(0, 2, 1, "فحص الجروبات والأسماء من واتساب")
         menu.add(0, 3, 2, "السجل")
+        menu.add(0, 4, 3, "إعدادات الحسابات (واتساب التوأم)")
         return true
     }
 
@@ -82,8 +83,24 @@ class MainActivity : AppCompatActivity() {
             1 -> showPerms()
             2 -> scanChats()
             3 -> startActivity(Intent(this, LogActivity::class.java))
+            4 -> showAccountSettings()
         }
         return true
+    }
+
+    private fun showAccountSettings() {
+        val items = arrayOf(
+            "عندي نسخة توأم (مزدوجة) من واتساب",
+            "عكس ترتيب الاختيار — فعّله لو الرسائل بتتبعت من الرقم الغلط"
+        )
+        val checked = booleanArrayOf(Store.twinEnabled(this), Store.twinSwap(this))
+        AlertDialog.Builder(this)
+            .setTitle("إعدادات الحسابات")
+            .setMultiChoiceItems(items, checked) { _, i, on ->
+                if (i == 0) Store.setTwinEnabled(this, on) else Store.setTwinSwap(this, on)
+            }
+            .setPositiveButton("تم", null)
+            .show()
     }
 
     // ------------------------------------------------------------------
@@ -119,6 +136,9 @@ class MainActivity : AppCompatActivity() {
         return t
     }
 
+    private fun targetsText(s: Schedule): String =
+        s.targets.joinToString("، ") { "${it.name} (${Wa.label(it.pkg)})" }
+
     private fun card(s: Schedule): View {
         val card = MaterialCardView(this)
         val lp = LinearLayout.LayoutParams(MATCH, WRAP)
@@ -143,7 +163,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         line(s.title.ifBlank { "(بدون عنوان)" }, 17f, true, false)
-        line("إلى: " + s.targets.joinToString("، "), 14f, false, false)
+        line("إلى: " + targetsText(s), 14f, false, false)
         line(describe(s), 13f, false, true)
 
         var preview = s.message.replace("\n", " ")
@@ -208,7 +228,7 @@ class MainActivity : AppCompatActivity() {
         }
         AlertDialog.Builder(this)
             .setTitle("إرسال الآن؟")
-            .setMessage("هيتبعت فعلياً إلى: ${s.targets.joinToString("، ")}\nلا تلمس الشاشة أثناء الإرسال.")
+            .setMessage("هيتبعت فعلياً إلى: ${targetsText(s)}\nلا تلمس الشاشة أثناء الإرسال.")
             .setPositiveButton("أرسل") { _, _ ->
                 Runner.enqueue(this, s)
                 toast("بدأ الإرسال… شوف السجل للنتيجة")
@@ -245,7 +265,7 @@ class MainActivity : AppCompatActivity() {
     private fun confirmDelete(s: Schedule) {
         AlertDialog.Builder(this)
             .setTitle("حذف الجدولة؟")
-            .setMessage(s.title.ifBlank { s.targets.joinToString("، ") })
+            .setMessage(s.title.ifBlank { targetsText(s) })
             .setPositiveButton("حذف") { _, _ ->
                 Scheduler.cancel(this, s.id)
                 if (s.attachmentPath.isNotEmpty()) File(s.attachmentPath).delete()
@@ -263,13 +283,30 @@ class MainActivity : AppCompatActivity() {
             showPerms()
             return
         }
+        val inst = Wa.installedList(this)
+        if (inst.isEmpty()) {
+            toast("واتساب غير مثبت على الجهاز")
+            return
+        }
+        val msg = "هيفتح واتساب ويقلّب قائمة المحادثات تلقائياً ويحفظ أسماء الجروبات والأشخاص " +
+            "لتختار منها عند إضافة جدولة.\n\nلا تلمس الشاشة أثناء الفحص (حوالي دقيقة لكل حساب)."
+        if (inst.size == 1) {
+            AlertDialog.Builder(this)
+                .setTitle("فحص أسماء ${Wa.label(inst[0])}")
+                .setMessage(msg)
+                .setPositiveButton("ابدأ") { _, _ -> svc.startScan(inst) }
+                .setNegativeButton("إلغاء", null)
+                .show()
+            return
+        }
+        // حسابان: اختر أيهما تفحص، أو الاثنين معاً
+        val labels = inst.map { Wa.badge(it) } + "الاثنين معاً"
         AlertDialog.Builder(this)
-            .setTitle("فحص أسماء واتساب")
-            .setMessage(
-                "هيفتح واتساب ويقلّب قائمة المحادثات تلقائياً ويحفظ أسماء الجروبات والأشخاص " +
-                    "لتظهر كاقتراحات عند كتابة اسم الجهة.\n\nلا تلمس الشاشة أثناء الفحص (حوالي دقيقة)."
-            )
-            .setPositiveButton("ابدأ") { _, _ -> svc.startScan() }
+            .setTitle("فحص أسماء أي حساب؟")
+            .setMessage(msg)
+            .setItems(labels.toTypedArray()) { _, i ->
+                svc.startScan(if (i < inst.size) listOf(inst[i]) else inst)
+            }
             .setNegativeButton("إلغاء", null)
             .show()
     }

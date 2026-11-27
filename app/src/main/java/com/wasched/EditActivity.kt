@@ -8,15 +8,17 @@ import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
-import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.MultiAutoCompleteTextView
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.widget.doAfterTextChanged
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.switchmaterial.SwitchMaterial
 import java.io.File
@@ -31,7 +33,8 @@ class EditActivity : AppCompatActivity() {
     private var isNew = false
 
     private lateinit var etTitle: EditText
-    private lateinit var etTargets: MultiAutoCompleteTextView
+    private lateinit var targetsBox: LinearLayout
+    private val targets = ArrayList<Target>()
     private lateinit var etMsg: EditText
     private lateinit var etJitter: EditText
     private lateinit var tvAtt: TextView
@@ -77,6 +80,9 @@ class EditActivity : AppCompatActivity() {
         attachPath = s.attachmentPath
         attachName = s.attachmentName
         oldAttachPath = s.attachmentPath
+        // جهات قديمة بدون حساب تاخد الحساب الافتراضي
+        val defPkg = Store.defaultPkg(this)
+        s.targets.forEach { targets.add(if (it.pkg.isEmpty()) it.copy(pkg = defPkg) else it) }
 
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
@@ -100,16 +106,18 @@ class EditActivity : AppCompatActivity() {
         col.addView(etTitle)
 
         // ---- الوجهات ----
-        etTargets = MultiAutoCompleteTextView(this)
-        etTargets.hint = "اسم الجروب أو الشخص كما يظهر في واتساب"
-        etTargets.setText(s.targets.joinToString(", "))
-        etTargets.setTokenizer(MultiAutoCompleteTextView.CommaTokenizer())
-        etTargets.setAdapter(
-            ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, Store.chats(this))
+        col.addView(label("إرسال إلى — اضغط على زرار الحساب بجانب كل جهة لتغيير الرقم اللي هيتبعت منه"))
+        targetsBox = LinearLayout(this)
+        targetsBox.orientation = LinearLayout.VERTICAL
+        col.addView(targetsBox)
+        val addRow = LinearLayout(this)
+        addRow.orientation = LinearLayout.HORIZONTAL
+        addRow.addView(
+            btn("＋ اختيار من قائمة الأسماء") { showPicker() },
+            LinearLayout.LayoutParams(0, WRAP, 1f)
         )
-        etTargets.threshold = 1
-        col.addView(label("إرسال إلى (افصل بفاصلة لو أكثر من جهة — الاقتراحات من «فحص الأسماء»)"))
-        col.addView(etTargets)
+        addRow.addView(btn("＋ كتابة اسم", true) { showManual() })
+        col.addView(addRow)
 
         // ---- الرسالة ----
         etMsg = EditText(this)
@@ -211,7 +219,153 @@ class EditActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------
 
+    // ---- الجهات والحسابات ----
+
+    /** الحسابات المتاحة للاختيار (المثبتة فقط، وإلا الاثنين) */
+    private fun accounts(): List<String> = Wa.installedList(this).ifEmpty { Wa.packages }
+
+    private fun renderTargets() {
+        targetsBox.removeAllViews()
+        if (targets.isEmpty()) {
+            val tv = TextView(this)
+            tv.text = "لم تضف أي جهة بعد"
+            tv.setTextColor(0xFF999999.toInt())
+            tv.setPadding(0, dp(8), 0, dp(8))
+            targetsBox.addView(tv)
+            return
+        }
+        targets.forEachIndexed { i, t ->
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+
+            val name = TextView(this)
+            name.text = t.name
+            name.textSize = 15f
+            row.addView(name, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+            row.addView(btn(Wa.badge(t.pkg), true) {
+                val list = accounts()
+                val next = list[(list.indexOf(t.pkg) + 1) % list.size]
+                targets[i] = t.copy(pkg = next)
+                Store.setDefaultPkg(this, next)
+                renderTargets()
+            })
+            row.addView(btn("✕", true) {
+                targets.removeAt(i)
+                renderTargets()
+            })
+            targetsBox.addView(row)
+        }
+    }
+
+    private fun addTarget(name: String, pkg: String) {
+        val t = Target(name.trim(), pkg)
+        if (t.name.isNotEmpty() && targets.none { it.name == t.name && it.pkg == t.pkg }) targets.add(t)
+    }
+
+    /** قائمة الأسماء المفحوصة من واتساب: بحث + اختيار متعدد + تبديل الحساب */
+    private fun showPicker() {
+        val accts = accounts()
+        var cur = Store.defaultPkg(this).let { if (accts.contains(it)) it else accts[0] }
+        val selected = HashMap<String, LinkedHashSet<String>>()
+        accts.forEach { selected[it] = LinkedHashSet() }
+
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(20), dp(8), dp(20), 0)
+
+        val search = EditText(this)
+        search.hint = "🔍 بحث بالاسم"
+        search.inputType = InputType.TYPE_CLASS_TEXT
+        val listBox = LinearLayout(this)
+        listBox.orientation = LinearLayout.VERTICAL
+
+        fun rebuild() {
+            listBox.removeAllViews()
+            val q = search.text.toString().trim().lowercase()
+            val names = Store.chats(this, cur).filter { q.isEmpty() || it.lowercase().contains(q) }
+            if (names.isEmpty()) {
+                val tv = TextView(this)
+                tv.text = if (Store.chats(this, cur).isEmpty())
+                    "لا توجد أسماء محفوظة لـ ${Wa.label(cur)} بعد.\nاضغط «فحص الآن» ليقرأها من واتساب."
+                else "لا نتائج"
+                tv.setPadding(0, dp(16), 0, dp(16))
+                listBox.addView(tv)
+                return
+            }
+            val sel = selected.getValue(cur)
+            names.forEach { n ->
+                val cb = CheckBox(this)
+                cb.text = n
+                cb.isChecked = sel.contains(n)
+                cb.setOnCheckedChangeListener { _, on -> if (on) sel.add(n) else sel.remove(n) }
+                listBox.addView(cb)
+            }
+        }
+
+        if (accts.size > 1) {
+            val rg = RadioGroup(this)
+            rg.orientation = if (accts.size > 2) RadioGroup.VERTICAL else RadioGroup.HORIZONTAL
+            accts.forEachIndexed { i, p ->
+                val rb = RadioButton(this)
+                rb.id = 1000 + i
+                rb.text = Wa.badge(p)
+                rg.addView(rb)
+            }
+            rg.check(1000 + accts.indexOf(cur))
+            rg.setOnCheckedChangeListener { _, id ->
+                cur = accts[id - 1000]
+                rebuild()
+            }
+            box.addView(rg)
+        }
+        box.addView(search)
+        val sv = ScrollView(this)
+        sv.addView(listBox)
+        box.addView(sv, LinearLayout.LayoutParams(MATCH, dp(320)))
+        search.doAfterTextChanged { rebuild() }
+        rebuild()
+
+        AlertDialog.Builder(this)
+            .setTitle("اختر الأشخاص والجروبات")
+            .setView(box)
+            .setPositiveButton("إضافة") { _, _ ->
+                var n = 0
+                selected.forEach { (p, names) -> names.forEach { addTarget(it, p); n++ } }
+                Store.setDefaultPkg(this, cur)
+                renderTargets()
+                if (n == 0) toast("لم تختر أي اسم")
+            }
+            .setNeutralButton("فحص الآن") { _, _ ->
+                val svc = WaAccessibilityService.instance
+                if (svc == null) toast("فعّل خدمة إمكانية الوصول أولاً") else svc.startScan(listOf(cur))
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showManual() {
+        val et = EditText(this)
+        et.hint = "اسم الجروب أو الشخص — افصل بفاصلة لو أكثر من اسم"
+        et.inputType = InputType.TYPE_CLASS_TEXT
+        val p = Store.defaultPkg(this)
+        val wrap = LinearLayout(this)
+        wrap.setPadding(dp(20), dp(8), dp(20), 0)
+        wrap.addView(et, LinearLayout.LayoutParams(MATCH, WRAP))
+        AlertDialog.Builder(this)
+            .setTitle("كتابة اسم (الحساب: ${Wa.label(p)})")
+            .setView(wrap)
+            .setPositiveButton("إضافة") { _, _ ->
+                et.text.toString().split(',', '،', '\n').forEach { addTarget(it, p) }
+                renderTargets()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
     private fun updateUi() {
+        renderTargets()
         val rep = swRepeat.isChecked
         btnTime.text = "الوقت: " + String.format(Locale.ENGLISH, "%02d:%02d", hour, minute)
         btnDays.visibility = if (rep) View.VISIBLE else View.GONE
@@ -301,12 +455,16 @@ class EditActivity : AppCompatActivity() {
     }
 
     private fun save() {
-        val targets = etTargets.text.toString()
-            .split(',', '،', '\n')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
         if (targets.isEmpty()) {
-            toast("اكتب اسم الجروب أو الشخص")
+            toast("أضف جروب أو شخص واحد على الأقل")
+            return
+        }
+        val missing = targets.map { it.pkg }.distinct().firstOrNull { !Wa.isInstalled(this, it) }
+        if (missing != null) {
+            toast(
+                "حساب ${Wa.label(missing)} غير متاح (غير مثبت، أو لم تفعّل «واتساب التوأم» من «إعدادات الحسابات» " +
+                    "في القائمة الرئيسية) — غيّر الحساب للجهات المرتبطة به"
+            )
             return
         }
         val msg = etMsg.text.toString()
@@ -315,8 +473,8 @@ class EditActivity : AppCompatActivity() {
             return
         }
 
-        s.title = etTitle.text.toString().trim().ifEmpty { targets.first() }
-        s.targets = targets
+        s.title = etTitle.text.toString().trim().ifEmpty { targets.first().name }
+        s.targets = ArrayList(targets)
         s.message = msg
         s.attachmentPath = attachPath
         s.attachmentName = attachName
